@@ -15,7 +15,8 @@ import {
   EXTRACTION_TOP_K_ENV,
   EXTRACTION_TOP_K_MAX,
 } from "../utils/constants.js";
-import { getEmbeddingProvider } from "../utils/embedding-provider.js";
+import { getActiveEmbeddingProviderName, getEmbeddingProvider } from "../utils/embedding-provider.js";
+import { embedTextBatch, resolveEmbedBatchSize } from "../utils/embeddings-batch.js";
 import {
   findRelevantConceptPagesV3,
   loadEmbeddingsForSearch,
@@ -50,6 +51,7 @@ export interface ExtractionContext {
 
 interface Provisional extends ConceptCandidate {
   vector?: number[];
+  pendingEmbedding?: boolean;
 }
 
 type ExtractionStrategy = NonNullable<ExtractionContextOptions["strategy"]>;
@@ -124,7 +126,18 @@ export async function createExtractionContext(
 
   async function record(concepts: ExtractedConcept[]): Promise<void> {
     if (mode === "none") return;
-    for (const concept of concepts) await recordProvisional(concept, provisional);
+    const fresh: Provisional[] = [];
+    for (const concept of concepts) {
+      const slug = slugify(concept.concept);
+      if (!slug) continue;
+      if (provisional.some((item) => item.slug === slug) || fresh.some((item) => item.slug === slug)) continue;
+      fresh.push({ slug, title: concept.concept, summary: concept.summary, aliases: [], pendingEmbedding: true });
+    }
+    if (fresh.length === 0) return;
+    // Deliberately no embedding here: vectors are computed lazily (and batched)
+    // by the next select() that actually ranks provisional candidates, so a
+    // compile without later sources issues no extra embedding requests.
+    provisional.push(...fresh);
   }
 
   return { select, record };
@@ -161,6 +174,7 @@ async function addSemanticCandidates(
       addSemanticHits(all, hits, semantic);
       worked = semantic.size > 0;
     }
+    await embedPendingProvisionals(all);
     const provisional = all.filter(hasVector);
     if (provisional.length > 0) {
       const hits = await provisionalHits(source, provisional, k);
@@ -171,6 +185,27 @@ async function addSemanticCandidates(
     return worked;
   } catch {
     return false;
+  }
+}
+
+/** Lazily embed provisionals that still lack vectors — one batched request, never per item. */
+async function embedPendingProvisionals(all: Provisional[]): Promise<void> {
+  const pending = all.filter((item) => !hasVector(item) && item.pendingEmbedding === true);
+  if (pending.length === 0) return;
+  try {
+    const vectors = await embedTextBatch(
+      getEmbeddingProvider(),
+      pending.map((item) => `${item.title}\n${item.summary}`),
+      resolveEmbedBatchSize(getActiveEmbeddingProviderName()),
+      undefined,
+      "document",
+    );
+    pending.forEach((item, index) => {
+      item.vector = vectors[index];
+    });
+  } finally {
+    // Whether embedding worked or failed, do not retry every select: exact-match still covers them.
+    for (const item of pending) item.pendingEmbedding = false;
   }
 }
 
@@ -236,17 +271,6 @@ function addCatalogFallback(
   }
 }
 
-async function recordProvisional(concept: ExtractedConcept, provisional: Provisional[]): Promise<void> {
-  const slug = slugify(concept.concept);
-  if (!slug || provisional.some((item) => item.slug === slug)) return;
-  const item: Provisional = { slug, title: concept.concept, summary: concept.summary, aliases: [] };
-  try {
-    item.vector = await getEmbeddingProvider().embed(`${item.title}\n${item.summary}`, "document");
-  } catch {
-    // The title remains available for exact matching when embeddings fail.
-  }
-  provisional.push(item);
-}
 
 /** Strip internal vectors and mark the source allowed to render a summary. */
 function present(
