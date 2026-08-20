@@ -194,6 +194,22 @@ export async function findRelevantPagesV3(
   return walkFreshPages(root, ranked, k, namespaceDirs);
 }
 
+/** Concept-namespace-only retrieval for extraction deduplication. */
+export async function findRelevantConceptPagesV3(
+  root: string,
+  store: EmbeddingStoreV3,
+  surface: RetrievalSurface,
+  question: string,
+  k: number,
+): Promise<{ hits: PageHitV3[]; stalePageIds: PageId[] }> {
+  const namespaceDirs = buildNamespaceDirs();
+  const liveIds = await buildLiveIdSet(root, ["concepts"], namespaceDirs);
+  const eligible = store.entries.filter((e) => e.pageId.startsWith("concepts/") && passesPrefilter(e.pageId, liveIds, surface));
+  if (eligible.length === 0) return { hits: [], stalePageIds: [] };
+  const queryVec = await embedQuery(question, store.dimensions);
+  return walkFreshPages(root, scorePageEntries(queryVec, eligible), k, namespaceDirs);
+}
+
 /**
  * Run the §4.6 chunk pipeline against an already-loaded v3 store. Same
  * prefilter→score→walk-ranked-freshness shape as the page pipeline, but a chunk

@@ -55,6 +55,12 @@ export const COMPILE_CONCURRENCY = 5;
 /** Upper clamp for LLMWIKI_COMPILE_CONCURRENCY / --concurrency, to bound provider rate-limit pressure. */
 export const COMPILE_CONCURRENCY_MAX = 50;
 
+/** Extraction deduplication strategy and semantic candidate cap. */
+export const EXTRACTION_DEDUP_ENV = "LLMWIKI_EXTRACTION_DEDUP";
+export const EXTRACTION_TOP_K_ENV = "LLMWIKI_EXTRACTION_TOP_K";
+export const EXTRACTION_TOP_K_DEFAULT = 50;
+export const EXTRACTION_TOP_K_MAX = 200;
+
 /** Env var: override the compile concurrency (positive integer, clamped to COMPILE_CONCURRENCY_MAX). */
 export const ENV_COMPILE_CONCURRENCY = "LLMWIKI_COMPILE_CONCURRENCY";
 

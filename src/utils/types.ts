@@ -69,6 +69,7 @@ export interface ExtractedConcept extends ProvenanceMetadata {
   concept: string;
   summary: string;
   is_new: boolean;
+  existing_slug?: string | null;
   tags?: string[];
 }
 
