@@ -34,7 +34,7 @@ function withLangLine(...lines: string[]): string[] {
  * downstream auditor can distinguish pages produced under different prompt
  * generations even when the model id is identical. Format is `vMAJOR`.
  */
-export const PROMPT_VERSION = "v1";
+export const PROMPT_VERSION = "v2";
 
 /** Allowed provenance state strings emitted by the LLM tool schema. */
 const PROVENANCE_STATE_VALUES: ProvenanceState[] = [
@@ -71,6 +71,10 @@ export const CONCEPT_EXTRACTION_TOOL = {
               type: "boolean",
               description: "True if this is a new concept not in existing wiki",
             },
+            existing_slug: {
+              type: ["string", "null"],
+              description: "Slug of the matching existing candidate, or null when new",
+            },
             tags: {
               type: "array",
               items: { type: "string" },
@@ -101,7 +105,7 @@ export const CONCEPT_EXTRACTION_TOOL = {
               description: "Slugs of other concepts whose evidence contradicts this one.",
             },
           },
-          required: ["concept", "summary", "is_new"],
+          required: ["concept", "summary", "existing_slug"],
         },
       },
     },
@@ -118,11 +122,11 @@ export const CONCEPT_EXTRACTION_TOOL = {
  */
 export function buildExtractionPrompt(
   sourceContent: string,
-  existingIndex: string,
+  existingCandidates: string,
 ): string {
-  const indexSection = existingIndex
-    ? `\n\nHere is the existing wiki index — avoid duplicating concepts already covered:\n\n${existingIndex}`
-    : "\n\nNo existing wiki pages yet.";
+  const indexSection = existingCandidates
+    ? `\n\nHere are existing concept candidates (match by slug, title, or alias; use existing_slug for a match):\n\n${existingCandidates}`
+    : "\n\nNo existing wiki concept candidates yet.";
 
   return [
     ...withLangLine(
@@ -208,6 +212,7 @@ interface RawConcept {
   concept: unknown;
   summary: unknown;
   is_new: unknown;
+  existing_slug?: unknown;
   tags?: unknown;
   confidence?: unknown;
   provenance_state?: unknown;
@@ -219,7 +224,8 @@ function isValidRawConcept(c: RawConcept): boolean {
   return (
     typeof c.concept === "string" &&
     typeof c.summary === "string" &&
-    typeof c.is_new === "boolean" &&
+    (c.is_new === undefined || typeof c.is_new === "boolean") &&
+    (c.existing_slug === undefined || c.existing_slug === null || typeof c.existing_slug === "string") &&
     (c.tags === undefined || Array.isArray(c.tags))
   );
 }
@@ -239,19 +245,52 @@ function coerceContradictedBy(raw: unknown): ContradictionRef[] | undefined {
   return refs.length > 0 ? refs : undefined;
 }
 
-/** Map a validated raw concept into an ExtractedConcept. */
-function mapRawConcept(c: RawConcept): ExtractedConcept {
-  const provenance = typeof c.provenance_state === "string" &&
-    PROVENANCE_STATE_VALUES.includes(c.provenance_state as ProvenanceState)
-    ? (c.provenance_state as ProvenanceState)
+/** Preserve the legacy flag when parsing outside an extraction candidate set. */
+function legacyIsNew(value: unknown): boolean {
+  return typeof value === "boolean" ? value : true;
+}
+
+/** Accept an existing slug only when the extraction context supplied it. */
+function validExistingSlug(value: unknown, candidates?: ReadonlySet<string>): string | null {
+  if (typeof value !== "string") return null;
+  const slug = value.trim();
+  return slug && (candidates === undefined || candidates.has(slug)) ? slug : null;
+}
+
+/** Preserve a supplied slug for callers using the legacy parser seam. */
+function legacyExistingSlug(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/** Coerce optional string tags without allowing non-string tool values through. */
+function coerceTags(value: unknown): string[] | undefined {
+  return Array.isArray(value) ? value.filter((tag): tag is string => typeof tag === "string") : undefined;
+}
+
+/** Coerce an optional numeric confidence value. */
+function coerceConfidence(value: unknown): number | undefined {
+  return typeof value === "number" ? value : undefined;
+}
+
+/** Coerce a provenance value against the tool's finite enum. */
+function coerceProvenance(value: unknown): ProvenanceState | undefined {
+  return typeof value === "string" && PROVENANCE_STATE_VALUES.includes(value as ProvenanceState)
+    ? (value as ProvenanceState)
     : undefined;
+}
+
+/** Map a validated raw concept into an ExtractedConcept. */
+function mapRawConcept(c: RawConcept, candidates?: ReadonlySet<string>): ExtractedConcept {
+  const existingSlug = validExistingSlug(c.existing_slug, candidates);
+  const isNew = candidates === undefined ? legacyIsNew(c.is_new) : existingSlug === null;
   return {
     concept: c.concept as string,
     summary: c.summary as string,
-    is_new: c.is_new as boolean,
-    tags: Array.isArray(c.tags) ? (c.tags as string[]) : undefined,
-    confidence: typeof c.confidence === "number" ? c.confidence : undefined,
-    provenanceState: provenance,
+    is_new: isNew,
+    existing_slug: candidates === undefined ? legacyExistingSlug(c.existing_slug) : existingSlug,
+    tags: coerceTags(c.tags),
+    confidence: coerceConfidence(c.confidence),
+    provenanceState: coerceProvenance(c.provenance_state),
     contradictedBy: coerceContradictedBy(c.contradicted_by),
   };
 }
@@ -293,7 +332,7 @@ export function buildSeedPagePrompt(
  * @param toolOutput - Raw JSON string returned from the extract_concepts tool.
  * @returns Array of ExtractedConcept objects.
  */
-export function parseConcepts(toolOutput: string): ExtractedConcept[] {
+export function parseConcepts(toolOutput: string, candidates?: ReadonlySet<string>): ExtractedConcept[] {
   try {
     const parsed = JSON.parse(toolOutput);
     let concepts: unknown = parsed.concepts ?? [];
@@ -301,7 +340,7 @@ export function parseConcepts(toolOutput: string): ExtractedConcept[] {
       concepts = JSON.parse(concepts);
     }
     if (!Array.isArray(concepts)) return [];
-    return concepts.filter(isValidRawConcept).map(mapRawConcept);
+    return concepts.filter(isValidRawConcept).map((c) => mapRawConcept(c, candidates));
   } catch {
     return [];
   }

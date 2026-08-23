@@ -3,7 +3,7 @@
  *
  * Owns the single responsibility of turning source files into
  * {@link ExtractionResult}s via the LLM: reading each source, sending it (with
- * the confined wiki index as dedup context) to the extraction model, and
+ * a bounded extraction context as dedup context) to the extraction model, and
  * fanning the batch out under a shared concurrency limit with first-failure
  * short-circuit. Expands the directly-changed batch to any unchanged sources
  * whose concepts overlap newly-extracted slugs. No pages are written here — the
@@ -12,10 +12,6 @@
 
 import { readFile } from "fs/promises";
 import path from "path";
-import {
-  readConfinedWikiFile,
-  warnDroppedWikiReadIfPresent,
-} from "./confined-wiki-read.js";
 import { callClaude } from "../utils/llm.js";
 import {
   CONCEPT_EXTRACTION_TOOL,
@@ -28,7 +24,11 @@ import {
 } from "./deps.js";
 import * as output from "../utils/output.js";
 import { verbose } from "../utils/output.js";
-import { INDEX_FILE, SOURCES_DIR } from "../utils/constants.js";
+import { SOURCES_DIR } from "../utils/constants.js";
+import {
+  createExtractionContext,
+  type SelectedConceptCandidate,
+} from "./extraction-context.js";
 import pLimit from "p-limit";
 import type {
   ExtractedConcept,
@@ -39,7 +39,7 @@ import type {
 /**
  * Extract a batch of sources in parallel under a shared concurrency limit.
  *
- * Promise.all preserves input order, so the result matches the old serial
+ * Promise.all preserves input order within each wave, so the result matches the old serial
  * order that mergeExtractions relies on when reconciling same-slug concepts.
  * On the first hard failure a shared `aborted` flag short-circuits every
  * not-yet-started source: pLimit keeps draining its queue after Promise.all
@@ -51,12 +51,13 @@ async function extractSourcesLimited(
   root: string,
   files: string[],
   limit: ReturnType<typeof pLimit>,
+  context: Awaited<ReturnType<typeof createExtractionContext>>,
 ): Promise<ExtractionResult[]> {
   let aborted = false;
   return Promise.all(files.map((file) => limit(async () => {
     if (aborted) throw new Error(`extraction skipped for ${file}: a prior source failed`);
     try {
-      return await extractForSource(root, file);
+      return await extractForSource(root, file, context);
     } catch (err) {
       aborted = true;
       throw err;
@@ -79,14 +80,25 @@ export async function runExtractionPhases(
   concurrency: number,
 ): Promise<ExtractionResult[]> {
   const limit = pLimit(concurrency);
-  const extractions = await extractSourcesLimited(root, toCompile.map((c) => c.file), limit);
+  const context = await createExtractionContext(root);
+  const extractions: ExtractionResult[] = [];
+  const files = toCompile.map((c) => c.file);
+  for (let offset = 0; offset < files.length; offset += Math.max(1, concurrency)) {
+    const wave = files.slice(offset, offset + Math.max(1, concurrency));
+    const results = await extractSourcesLimited(root, wave, limit, context);
+    extractions.push(...results);
+    for (const result of results) await context.record(result.concepts);
+  }
 
   const lateAffected = findLateAffectedSources(extractions, state, allChanges);
   for (const file of lateAffected) {
     output.status("~", output.info(`${file} [shares concept with new source]`));
   }
-  const lateExtractions = await extractSourcesLimited(root, lateAffected, limit);
-  for (const result of lateExtractions) extractions.push(result);
+  const lateExtractions = await extractSourcesLimited(root, lateAffected, limit, context);
+  for (const result of lateExtractions) {
+    extractions.push(result);
+    await context.record(result.concepts);
+  }
 
   return extractions;
 }
@@ -98,6 +110,7 @@ export async function runExtractionPhases(
 async function extractForSource(
   root: string,
   sourceFile: string,
+  context: Awaited<ReturnType<typeof createExtractionContext>>,
 ): Promise<ExtractionResult> {
   output.status("*", output.info(`Extracting: ${sourceFile}`));
 
@@ -106,8 +119,9 @@ async function extractForSource(
   const lines = sourceContent.split("\n").length;
   const chars = sourceContent.length;
   verbose(`source ${sourceFile}: ${lines} lines, ${chars} chars`);
-  const existingIndex = await readConfinedExtractionIndex(root);
-  const concepts = await extractConcepts(sourceContent, existingIndex);
+  const candidates = await context.select(sourceContent);
+  const candidateKeys = new Set(candidates.map((candidate) => candidate.slug));
+  const concepts = await extractConcepts(sourceContent, renderCandidates(candidates), candidateKeys);
 
   if (concepts.length > 0) {
     const names = concepts.map((c) => c.concept).join(", ");
@@ -116,43 +130,35 @@ async function extractForSource(
   return { sourceFile, sourcePath, sourceContent, concepts };
 }
 
-/**
- * Read `wiki/index.md` through the confined helper for the EXTRACTION prompt.
- * The index bytes are sent to the extraction LLM as dedup context, so a
- * symlinked `wiki/index.md` whose target escapes the project root is dropped
- * (warned, skipped) and extraction proceeds with an EMPTY index — its
- * out-of-tree bytes never reach the provider. An absent index yields an empty
- * string, byte-identical to before.
- *
- * This is the fixed-file (`readConfinedWikiFile`) twin of the per-page
- * `readWikiPageContentOrWarn(..., warnAlways=false)` policy: absence is normal,
- * so the drop warning fires only when the file physically exists.
- */
-async function readConfinedExtractionIndex(root: string): Promise<string> {
-  const result = await readConfinedWikiFile(root, INDEX_FILE);
-  if ("content" in result) return result.content;
-  // An absent index shares the escapes-dir reason; warn only when index.md
-  // physically exists (an escaping symlink or a fail-closed read).
-  await warnDroppedWikiReadIfPresent(path.join(root, INDEX_FILE), INDEX_FILE, result.dropped);
-  return "";
+function renderCandidates(candidates: SelectedConceptCandidate[]): string {
+  return candidates.map(renderCandidate).join("\n");
+}
+
+/** Render semantic hits with summaries; catalog fallback entries stay compact. */
+function renderCandidate(candidate: SelectedConceptCandidate): string {
+  const line = `- ${candidate.title} (slug: ${candidate.slug}; aliases: ${candidate.aliases.join(", ")})`;
+  return candidate.source === "semantic" && candidate.summary
+    ? `${line} — ${candidate.summary}`
+    : line;
 }
 
 /**
  * Call Claude to extract concepts from a source document.
  * @param sourceContent - Full source document text.
- * @param existingIndex - Current wiki index for deduplication.
+ * @param existingCandidates - Bounded title/slug/alias catalog for deduplication.
  * @returns Parsed array of extracted concepts.
  */
 async function extractConcepts(
   sourceContent: string,
-  existingIndex: string,
+  existingCandidates: string,
+  candidateKeys: ReadonlySet<string>,
 ): Promise<ExtractedConcept[]> {
-  const system = buildExtractionPrompt(sourceContent, existingIndex);
+  const system = buildExtractionPrompt(sourceContent, existingCandidates);
   const rawOutput = await callClaude({
     system,
     messages: [{ role: "user", content: "Extract the key concepts from this source." }],
     tools: [CONCEPT_EXTRACTION_TOOL],
   });
 
-  return parseConcepts(rawOutput);
+  return parseConcepts(rawOutput, candidateKeys);
 }
